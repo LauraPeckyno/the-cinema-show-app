@@ -1171,6 +1171,38 @@ async function preferPhoneMicrophone(): Promise<void> {
   }
 }
 
+function getAudioRouteModule(): any {
+  try {
+    return require("@/modules/expo-audio-route").default;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * iPhone: record the mic in the app itself (voice processing off) so the music is
+ * never ducked or thinned. Resolves with the sample rate, or 0 if unavailable, in
+ * which case the web view opens the mic itself as before.
+ */
+async function startNativeMic(): Promise<number> {
+  if (Platform.OS !== "ios") return 0;
+  const module = getAudioRouteModule();
+  if (!module?.startMicCaptureAsync) return 0;
+  try {
+    const result = await module.startMicCaptureAsync();
+    if (result?.started && result.sampleRate) return result.sampleRate;
+    console.log("[MicPassthrough] Native mic unavailable, using web mic", result?.reason);
+  } catch (e) {
+    console.log("[MicPassthrough] Native mic failed, using web mic", e);
+  }
+  return 0;
+}
+
+function stopNativeMic() {
+  if (Platform.OS !== "ios") return;
+  getAudioRouteModule()?.stopMicCaptureAsync?.().catch(() => {});
+}
+
 // ─── Native Implementation (WebView with Web Audio API) ─────────────────────
 
 function NativeMicPassthrough({
@@ -1194,6 +1226,11 @@ function NativeMicPassthrough({
   const lastWebViewRef = useRef<any>(null);
   const micOpenRef = useRef(false);
   const startRequestRef = useRef(0);
+  const micWantedRef = useRef(false);
+  const nativeRateRef = useRef(0);
+  const restartJsRef = useRef("");
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const [WebViewComponent, setWebViewComponent] = useState<any>(null);
   const [isReady, setIsReady] = useState(false);
   const [permissionGranted, setPermissionGranted] = useState(false);
@@ -1308,32 +1345,96 @@ async function preferBuiltInMic(current) {
   }
 }
 
+// ── Native mic stream (iPhone) ──
+var nativeInputRate = 0;
+var micRing = null, micRead = 0, micWrite = 0, micBuffered = 0, micPrimed = false;
+var nativeSourceNode = null;
+function useNativeInput(rate) {
+  nativeInputRate = rate || 0;
+  micRing = nativeInputRate ? new Float32Array(Math.ceil(nativeInputRate)) : null;
+  micRead = 0; micWrite = 0; micBuffered = 0; micPrimed = false;
+}
+function pushMic(b64) {
+  if (!micRing || !running) return;
+  var bin = atob(b64);
+  var n = bin.length >> 1;
+  var cap = micRing.length;
+  for (var i = 0; i < n; i++) {
+    var v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+    if (v >= 32768) v -= 65536;
+    micRing[micWrite] = v / 32768;
+    micWrite = (micWrite + 1) % cap;
+  }
+  micBuffered += n;
+  // Keep the delay short: if samples pile up, skip ahead to a small cushion.
+  if (micBuffered > nativeInputRate * 0.15) {
+    var drop = micBuffered - Math.floor(nativeInputRate * 0.05);
+    micRead = (micRead + drop) % cap;
+    micBuffered -= drop;
+  }
+}
+function createNativeMicSource(ctx) {
+  var node = ctx.createScriptProcessor(1024, 1, 1);
+  var cushion = Math.floor(ctx.sampleRate * 0.04);
+  node.onaudioprocess = function(e) {
+    var out = e.outputBuffer.getChannelData(0);
+    var len = out.length;
+    if (!micRing || micBuffered < len || (!micPrimed && micBuffered < len + cushion)) {
+      micPrimed = false;
+      out.fill(0);
+      return;
+    }
+    micPrimed = true;
+    var cap = micRing.length;
+    for (var i = 0; i < len; i++) {
+      out[i] = micRing[micRead];
+      micRead = (micRead + 1) % cap;
+    }
+    micBuffered -= len;
+  };
+  nativeSourceNode = node;
+  return node;
+}
+
 async function startPassthrough(trackId, bpm, intensity, vol, dryWetMix, effectVolumeMultiplier, tightGate) {
   try {
     stopPassthrough();
     log('Starting BOLD mic passthrough for track ' + trackId);
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('getUserMedia not available in this WebView context');
+    var source;
+    if (nativeInputRate) {
+      // iPhone: the app records the mic itself and streams it here, so WebKit never
+      // opens the mic and never applies call-style processing to the music.
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: nativeInputRate,
+        latencyHint: 'interactive'
+      });
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      source = createNativeMicSource(audioCtx);
+      log('Using native mic stream at ' + nativeInputRate + ' Hz');
+    } else {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('getUserMedia not available in this WebView context');
+      }
+
+      log('Requesting getUserMedia...');
+      stream = await navigator.mediaDevices.getUserMedia({ audio: inputConstraints() });
+      log('Got media stream with ' + stream.getAudioTracks().length + ' audio tracks');
+      stream = await preferBuiltInMic(stream);
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: 44100,
+        latencyHint: 'interactive'
+      });
+      log('AudioContext state: ' + audioCtx.state);
+
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+        log('AudioContext resumed, state: ' + audioCtx.state);
+      }
+
+      source = audioCtx.createMediaStreamSource(stream);
     }
-
-    log('Requesting getUserMedia...');
-    stream = await navigator.mediaDevices.getUserMedia({ audio: inputConstraints() });
-    log('Got media stream with ' + stream.getAudioTracks().length + ' audio tracks');
-    stream = await preferBuiltInMic(stream);
-
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({
-      sampleRate: 44100,
-      latencyHint: 'interactive'
-    });
-    log('AudioContext state: ' + audioCtx.state);
-
-    if (audioCtx.state === 'suspended') {
-      await audioCtx.resume();
-      log('AudioContext resumed, state: ' + audioCtx.state);
-    }
-
-    var source = audioCtx.createMediaStreamSource(stream);
 
     outputGain = audioCtx.createGain();
     // Start at 0 and ramp up over 4 seconds for smooth transition
@@ -1435,6 +1536,8 @@ function stopPassthrough() {
   running = false;
   if (meteringInterval) { clearInterval(meteringInterval); meteringInterval = null; }
   if (stream) { stream.getTracks().forEach(function(t) { t.stop(); }); stream = null; }
+  if (nativeSourceNode) { nativeSourceNode.onaudioprocess = null; try { nativeSourceNode.disconnect(); } catch(e) {} nativeSourceNode = null; }
+  if (micRing) { micRead = 0; micWrite = 0; micBuffered = 0; micPrimed = false; }
   if (audioCtx) {
     try { audioCtx.close(); } catch(e) {}
     audioCtx = null;
@@ -1518,22 +1621,57 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
     }
   }, [onLevelUpdate, onError]);
 
+  // iPhone: forward the app's own mic recording into the effects.
+  useEffect(() => {
+    if (Platform.OS !== "ios") return;
+    const module = getAudioRouteModule();
+    if (!module?.addListener) return;
+    const dataSub = module.addListener("onMicData", (event: { data: string; rate: number }) => {
+      const webView = webViewRef.current;
+      if (!webView || !micOpenRef.current || !nativeRateRef.current) return;
+      if (event.rate !== nativeRateRef.current) {
+        // The phone changed its audio rate (headphones in or out): rebuild at the new rate.
+        nativeRateRef.current = event.rate;
+        webView.injectJavaScript(`useNativeInput(${event.rate}); ${restartJsRef.current}`);
+        return;
+      }
+      webView.injectJavaScript(`pushMic("${event.data}"); true;`);
+    });
+    const stopSub = module.addListener("onMicStopped", () => {
+      onErrorRef.current?.("The microphone was interrupted. Tap the mic button to turn it back on.");
+    });
+    return () => {
+      dataSub.remove();
+      stopSub.remove();
+    };
+  }, []);
+
   // Start/stop passthrough when isActive changes
   useEffect(() => {
+    micWantedRef.current = isActive;
     if (!webViewRef.current || !isReady || !permissionGranted) return;
 
     const requestId = ++startRequestRef.current;
 
     if (isActive) {
       const js = `recoveries = 0; startPassthrough(${trackId}, ${bpm}, ${intensity}, ${vol}, ${mix}, ${wetEffectVolume}, ${tightGate}); true;`;
-      void preferPhoneMicrophone().then(() => {
+      const begin: Promise<number> =
+        Platform.OS === "ios" ? startNativeMic() : preferPhoneMicrophone().then(() => 0);
+      void begin.then((rate) => {
         // A newer start/stop (or leaving the screen) replaced this request.
-        if (requestId !== startRequestRef.current || !webViewRef.current) return;
+        if (requestId !== startRequestRef.current || !webViewRef.current) {
+          if (rate && !micWantedRef.current) stopNativeMic();
+          return;
+        }
+        nativeRateRef.current = rate;
+        restartJsRef.current = js;
         micOpenRef.current = true;
-        webViewRef.current.injectJavaScript(js);
+        webViewRef.current.injectJavaScript(`useNativeInput(${rate}); ${js}`);
       });
     } else {
       webViewRef.current.injectJavaScript("stopPassthrough(); true;");
+      stopNativeMic();
+      nativeRateRef.current = 0;
       if (micOpenRef.current) {
         micOpenRef.current = false;
         keepMusicPlayback();
@@ -1551,6 +1689,8 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
   useEffect(() => {
     return () => {
       startRequestRef.current += 1;
+      micWantedRef.current = false;
+      stopNativeMic();
       try {
         lastWebViewRef.current?.injectJavaScript("stopPassthrough(); true;");
       } catch {
