@@ -1171,6 +1171,10 @@ async function preferPhoneMicrophone(): Promise<void> {
   }
 }
 
+// Android delivers the mic in 40 ms pieces with less even timing, so it keeps a
+// slightly deeper buffer. iPhone uses the defaults inside the web view.
+const NATIVE_BUFFER_ARGS = Platform.OS === "android" ? ", 0.1, 0.3, 0.1" : "";
+
 function getAudioRouteModule(): any {
   try {
     return require("@/modules/expo-audio-route").default;
@@ -1185,7 +1189,7 @@ function getAudioRouteModule(): any {
  * which case the web view opens the mic itself as before.
  */
 async function startNativeMic(): Promise<number> {
-  if (Platform.OS !== "ios") return 0;
+  if (Platform.OS !== "ios" && Platform.OS !== "android") return 0;
   const module = getAudioRouteModule();
   if (!module?.startMicCaptureAsync) return 0;
   try {
@@ -1199,7 +1203,7 @@ async function startNativeMic(): Promise<number> {
 }
 
 function stopNativeMic() {
-  if (Platform.OS !== "ios") return;
+  if (Platform.OS !== "ios" && Platform.OS !== "android") return;
   getAudioRouteModule()?.stopMicCaptureAsync?.().catch(() => {});
 }
 
@@ -1349,8 +1353,13 @@ async function preferBuiltInMic(current) {
 var nativeInputRate = 0;
 var micRing = null, micRead = 0, micWrite = 0, micBuffered = 0, micPrimed = false;
 var nativeSourceNode = null;
-function useNativeInput(rate) {
+// Buffer timing in seconds. Defaults are the iPhone's; Android passes its own.
+var micCushionSec = 0.04, micMaxSec = 0.15, micKeepSec = 0.05;
+function useNativeInput(rate, cushionSec, maxSec, keepSec) {
   nativeInputRate = rate || 0;
+  micCushionSec = cushionSec || 0.04;
+  micMaxSec = maxSec || 0.15;
+  micKeepSec = keepSec || 0.05;
   micRing = nativeInputRate ? new Float32Array(Math.ceil(nativeInputRate)) : null;
   micRead = 0; micWrite = 0; micBuffered = 0; micPrimed = false;
 }
@@ -1367,15 +1376,15 @@ function pushMic(b64) {
   }
   micBuffered += n;
   // Keep the delay short: if samples pile up, skip ahead to a small cushion.
-  if (micBuffered > nativeInputRate * 0.15) {
-    var drop = micBuffered - Math.floor(nativeInputRate * 0.05);
+  if (micBuffered > nativeInputRate * micMaxSec) {
+    var drop = micBuffered - Math.floor(nativeInputRate * micKeepSec);
     micRead = (micRead + drop) % cap;
     micBuffered -= drop;
   }
 }
 function createNativeMicSource(ctx) {
   var node = ctx.createScriptProcessor(1024, 1, 1);
-  var cushion = Math.floor(ctx.sampleRate * 0.04);
+  var cushion = Math.floor(ctx.sampleRate * micCushionSec);
   node.onaudioprocess = function(e) {
     var out = e.outputBuffer.getChannelData(0);
     var len = out.length;
@@ -1623,7 +1632,7 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
 
   // iPhone: forward the app's own mic recording into the effects.
   useEffect(() => {
-    if (Platform.OS !== "ios") return;
+    if (Platform.OS !== "ios" && Platform.OS !== "android") return;
     const module = getAudioRouteModule();
     if (!module?.addListener) return;
     const dataSub = module.addListener("onMicData", (event: { data: string; rate: number }) => {
@@ -1632,7 +1641,7 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
       if (event.rate !== nativeRateRef.current) {
         // The phone changed its audio rate (headphones in or out): rebuild at the new rate.
         nativeRateRef.current = event.rate;
-        webView.injectJavaScript(`useNativeInput(${event.rate}); ${restartJsRef.current}`);
+        webView.injectJavaScript(`useNativeInput(${event.rate}${NATIVE_BUFFER_ARGS}); ${restartJsRef.current}`);
         return;
       }
       webView.injectJavaScript(`pushMic("${event.data}"); true;`);
@@ -1655,8 +1664,12 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
 
     if (isActive) {
       const js = `recoveries = 0; startPassthrough(${trackId}, ${bpm}, ${intensity}, ${vol}, ${mix}, ${wetEffectVolume}, ${tightGate}); true;`;
+      // iPhone and Android record the mic in the app itself; if that is unavailable
+      // the web view opens the mic as before.
       const begin: Promise<number> =
-        Platform.OS === "ios" ? startNativeMic() : preferPhoneMicrophone().then(() => 0);
+        Platform.OS === "ios"
+          ? startNativeMic()
+          : startNativeMic().then((rate) => rate || preferPhoneMicrophone().then(() => 0));
       void begin.then((rate) => {
         // A newer start/stop (or leaving the screen) replaced this request.
         if (requestId !== startRequestRef.current || !webViewRef.current) {
@@ -1666,7 +1679,7 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
         nativeRateRef.current = rate;
         restartJsRef.current = js;
         micOpenRef.current = true;
-        webViewRef.current.injectJavaScript(`useNativeInput(${rate}); ${js}`);
+        webViewRef.current.injectJavaScript(`useNativeInput(${rate}${rate ? NATIVE_BUFFER_ARGS : ""}); ${js}`);
       });
     } else {
       webViewRef.current.injectJavaScript("stopPassthrough(); true;");
